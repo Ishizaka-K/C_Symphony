@@ -1,0 +1,1 @@
+"""Claude Symphony application package."""

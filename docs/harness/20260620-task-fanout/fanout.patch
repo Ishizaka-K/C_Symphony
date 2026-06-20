@@ -1,0 +1,224 @@
+diff --git a/app/core/task_fanout.py b/app/core/task_fanout.py
+new file mode 100644
+index 0000000..e6ac1ac
+--- /dev/null
++++ b/app/core/task_fanout.py
+@@ -0,0 +1,56 @@
++from __future__ import annotations
++
++import os
++import re
++from dataclasses import dataclass
++from typing import List, Tuple
++
++
++@dataclass(frozen=True)
++class TaskSpec:
++    key: str
++    title: str
++    path: str
++
++
++def _natural_key(value: str) -> Tuple[Tuple[int, object], ...]:
++    parts = re.split(r"(\d+)", value)
++    return tuple(
++        (0, int(part)) if part.isdigit() else (1, part.casefold())
++        for part in parts
++    )
++
++
++def _task_title(path: str, fallback: str) -> str:
++    with open(path, "r", encoding="utf-8") as handle:
++        for line in handle:
++            match = re.match(r"^#\s+(.+?)\s*$", line)
++            if match:
++                return match.group(1)
++    return fallback
++
++
++def discover_tasks(vault_path: str) -> List[TaskSpec]:
++    task_dir = os.path.join(vault_path, "Task")
++    if not os.path.isdir(task_dir):
++        return []
++
++    filenames = [
++        filename
++        for filename in os.listdir(task_dir)
++        if filename.startswith("Task")
++        and filename.endswith(".md")
++        and os.path.isfile(os.path.join(task_dir, filename))
++    ]
++    filenames.sort(key=_natural_key)
++
++    tasks = []
++    for filename in filenames:
++        key = os.path.splitext(filename)[0]
++        path = os.path.join(task_dir, filename)
++        tasks.append(
++            TaskSpec(
++                key=key,
++                title=_task_title(path, key),
++                path=path,
++            )
++        )
++    return tasks
+diff --git a/app/core/state.py b/app/core/state.py
+index 43dff71..80c9507 100644
+--- a/app/core/state.py
++++ b/app/core/state.py
+@@ -16,6 +16,7 @@ from .config_paths import (
+     state_file,
+ )
+ from .models import ExecutionStatus, Item, ItemStatus, Project, SkillExecution
++from .task_fanout import discover_tasks
+ 
+ 
+ class StateError(Exception):
+@@ -140,6 +141,53 @@ class StateManager:
+ 
+     create_item = add_item
+ 
++    def create_items_from_tasks(
++        self,
++        source_item_id: str,
++        column: str,
++        skill_type: str,
++        project_id: str = None,
++    ) -> List[Item]:
++        pid, _index, state = self._find_item(source_item_id, project_id)
++        project = Project.from_dict(state["project"])
++        tasks = discover_tasks(project.vault_path)
++        if not tasks:
++            return []
++
++        with self._lock_for(pid):
++            state = self._load_unlocked(pid)
++            self._item_index_in_state(state, source_item_id)
++
++            existing_keys = set()
++            for item_data in state["items"]:
++                metadata = item_data.get("metadata") or {}
++                if metadata.get("source_item_id") == source_item_id:
++                    task_key = metadata.get("task_key")
++                    if task_key:
++                        existing_keys.add(task_key)
++
++            created = []
++            for task in tasks:
++                if task.key in existing_keys:
++                    continue
++                item = Item(
++                    id=_new_id("item"),
++                    project_id=pid,
++                    title=task.title,
++                    column=column,
++                    skill_type=skill_type,
++                    metadata={
++                        "source_item_id": source_item_id,
++                        "task_key": task.key,
++                        "task_path": task.path,
++                    },
++                )
++                state["items"].append(item.to_dict())
++                created.append(item)
++                existing_keys.add(task.key)
++
++            if created:
++                self._save_unlocked(pid, state)
++            return created
++
+     def get_items(self, project_id: str) -> List[Item]:
+         return [Item.from_dict(item) for item in self.load(project_id)["items"]]
+ 
+diff --git a/app/core/skill_config.py b/app/core/skill_config.py
+index e716ad9..f53df32 100644
+--- a/app/core/skill_config.py
++++ b/app/core/skill_config.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import json
+ import os
+-from typing import Any, Dict, List
++from typing import Any, Dict, List, Optional
+ 
+ 
+ class SkillConfigError(Exception):
+@@ -32,3 +32,18 @@ class SkillConfig:
+ 
+     def base_flags(self) -> List[str]:
+         return [str(flag) for flag in self._data["base_flags"]]
++
++    def fanout_target(self, skill_type: str) -> Optional[Dict[str, str]]:
++        entry = self._data.get(skill_type)
++        if not isinstance(entry, dict):
++            return None
++
++        fanout = entry.get("fanout")
++        if fanout is None:
++            return None
++        if not isinstance(fanout, dict):
++            raise SkillConfigError("invalid fanout config: %s" % skill_type)
++
++        column = fanout.get("column")
++        target_skill_type = fanout.get("skill_type")
++        if not column or not target_skill_type:
++            raise SkillConfigError("invalid fanout config: %s" % skill_type)
++        return {"column": str(column), "skill_type": str(target_skill_type)}
+diff --git a/app/controller.py b/app/controller.py
+index 1d4277c..630b64c 100644
+--- a/app/controller.py
++++ b/app/controller.py
+@@ -153,6 +153,31 @@ class AppController(QObject):
+ 
+         self.itemUpdated.emit(item)
+         self.statusChanged.emit(item_id, item.status)
++        if execution_status == ExecutionStatus.COMPLETED.value:
++            self._maybe_fan_out(item)
++
++    def _maybe_fan_out(self, item: Any) -> None:
++        if item.status != ItemStatus.COMPLETED.value or item.column != "breakdown":
++            return
++
++        fanout_target = getattr(self.config, "fanout_target", None)
++        if fanout_target is None:
++            return
++
++        try:
++            target = fanout_target(item.skill_type)
++            if not target:
++                return
++            children = self.state.create_items_from_tasks(
++                item.id,
++                target["column"],
++                target["skill_type"],
++                project_id=item.project_id,
++            )
++        except Exception as exc:
++            self._emit_error(exc)
++            return
++
++        for child in children:
++            self.itemAdded.emit(child)
+ 
+     def _execution_to_item_status(self, execution_status: str) -> str:
+         if execution_status in (ExecutionStatus.STARTING.value, ExecutionStatus.RUNNING.value):
+diff --git a/config/skills.json b/config/skills.json
+index ca10008..39be3f5 100644
+--- a/config/skills.json
++++ b/config/skills.json
+@@ -11,7 +11,14 @@
+   },
+   "harness-design": { "slash": "/harness-design", "phase": "impl" },
+   "design-review": { "slash": "/harness-review", "phase": "review" },
+-  "task-planner": { "slash": "/task-planner-reviewer", "phase": "impl" },
++  "task-planner": {
++    "slash": "/task-planner-reviewer",
++    "phase": "impl",
++    "fanout": {
++      "column": "implementation",
++      "skill_type": "harness-implement"
++    }
++  },
+   "task-review": { "slash": "/task-planner-reviewer", "phase": "review" },
+   "harness-implement": { "slash": "/harness-implement", "phase": "impl" },
+   "impl-review": { "slash": "/task-review-agent", "phase": "review" }

@@ -1,0 +1,24 @@
+{
+  "base_flags": [
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "harness-design": { "slash": "/harness-design", "phase": "impl" },
+  "design-review": { "slash": "/harness-review", "phase": "review" },
+  "task-planner": {
+    "slash": "/task-planner-reviewer",
+    "phase": "impl",
+    "fanout": {
+      "column": "implementation",
+      "skill_type": "harness-implement"
+    }
+  },
+  "task-review": { "slash": "/task-planner-reviewer", "phase": "review" },
+  "harness-implement": { "slash": "/harness-implement", "phase": "impl" },
+  "impl-review": { "slash": "/task-review-agent", "phase": "review" }
+}
