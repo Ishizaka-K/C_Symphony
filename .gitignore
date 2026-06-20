@@ -13,3 +13,6 @@ venv/
 
 # Reference / third-party sample project (not part of this repo)
 /sample/
+
+# Internal docs (design notes, codex logs — contain local paths)
+/docs/
